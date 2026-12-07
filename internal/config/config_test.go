@@ -213,3 +213,43 @@ func TestLoadMissingFile(t *testing.T) {
 		t.Fatal("应当报错")
 	}
 }
+
+// TestLoadIPFamily 校验协议族与自定义 DHT 节点的解析与校验。
+func TestLoadIPFamily(t *testing.T) {
+	path := writeTemp(t, "ip_family: ipv6\ndht_nodes:\n  - \"dht.transmissionbt.com:6881\"\n  - \"[2001:db8::1]:6881\"\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.IPFamily != "ipv6" {
+		t.Errorf("ip_family = %q，期望 ipv6", cfg.IPFamily)
+	}
+	if len(cfg.DHTNodes) != 2 {
+		t.Fatalf("dht_nodes = %v，期望 2 条", cfg.DHTNodes)
+	}
+	opts := cfg.Options()
+	fam := opts.ForcedFamilies()
+	if fam.IPv4 || !fam.IPv6 {
+		t.Errorf("强制协议族 = %+v，期望仅 IPv6", fam)
+	}
+	if got := opts.ResolvedDHTNodes(); len(got) != 2 {
+		t.Errorf("解析后的 DHT 节点 = %v，期望沿用配置", got)
+	}
+
+	// 默认 auto：不强制任何协议族，DHT 节点用内置列表
+	def, err := Load(writeTemp(t, "addr: \"127.0.0.1:1\"\n"))
+	if err != nil {
+		t.Fatalf("加载默认配置失败: %v", err)
+	}
+	if !def.Options().ForcedFamilies().IsZero() {
+		t.Error("auto 不应强制协议族")
+	}
+	if len(def.Options().ResolvedDHTNodes()) == 0 {
+		t.Error("未配置 dht_nodes 时应回落到内置列表")
+	}
+
+	// 非法取值必须报错
+	if _, err := Load(writeTemp(t, "ip_family: ipv9\n")); err == nil {
+		t.Fatal("非法 ip_family 应当报错")
+	}
+}

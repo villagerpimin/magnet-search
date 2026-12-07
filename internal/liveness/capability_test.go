@@ -108,9 +108,13 @@ func TestDetectWithoutTargets(t *testing.T) {
 	if okUDP || reasonUDP == "" {
 		t.Fatalf("未配置 tracker 时应当不可用并说明原因: %v %s", okUDP, reasonUDP)
 	}
-	okDHT, reasonDHT := detectDHT(context.Background(), Config{}, time.Second)
-	if okDHT || reasonDHT == "" {
-		t.Fatalf("未配置节点时应当不可用并说明原因: %v %s", okDHT, reasonDHT)
+	okDHTv4, reasonDHTv4 := detectDHTFamily(context.Background(), Config{}, IPv4Only(), time.Second)
+	if okDHTv4 || reasonDHTv4 == "" {
+		t.Fatalf("未配置节点时 IPv4 应当不可用并说明原因: %v %s", okDHTv4, reasonDHTv4)
+	}
+	okDHTv6, reasonDHTv6 := detectDHTFamily(context.Background(), Config{}, IPv6Only(), time.Second)
+	if okDHTv6 || reasonDHTv6 == "" {
+		t.Fatalf("未配置节点时 IPv6 应当不可用并说明原因: %v %s", okDHTv6, reasonDHTv6)
 	}
 }
 
@@ -125,5 +129,27 @@ func TestDetectHasHardTimeout(t *testing.T) {
 	Detect(context.Background(), cfg)
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("能力探测耗时过长: %v", elapsed)
+	}
+}
+
+// TestDetectDHTFamilySeparatesIPv6 校验按族探测：IPv6 节点可达时只报 IPv6，
+// 这样 IPv4 出口被运营商拦截的网络仍然能启用 DHT 通道。
+func TestDetectDHTFamilySeparatesIPv6(t *testing.T) {
+	addr := startDHT6Mock(t, func(query []byte) []byte {
+		return dhtReply(t, query, bencode.NewDict(map[string]bencode.Value{
+			"id":    bencode.NewBytes(make([]byte, 20)),
+			"token": bencode.NewBytes(make([]byte, 8)),
+			"nodes": bencode.NewBytes(make([]byte, 26)),
+		}))
+	})
+	cfg := Config{DHTNodes: []string{addr}, Timeout: 2 * time.Second}
+
+	ok6, reason6 := detectDHTFamily(context.Background(), cfg, IPv6Only(), 2*time.Second)
+	if !ok6 {
+		t.Fatalf("IPv6 回环节点应当可达: %s", reason6)
+	}
+	ok4, _ := detectDHTFamily(context.Background(), cfg, IPv4Only(), 2*time.Second)
+	if ok4 {
+		t.Fatal("只有 IPv6 字面量时 IPv4 通道不应判定为可用")
 	}
 }

@@ -28,10 +28,15 @@ const (
 )
 
 // udpTracker 通过 BEP 41 的 UDP 协议探测单个 tracker。
+//
+// tracker 地址通常是域名，可能同时有 A 与 AAAA 记录；IPv4 出口被拦截时
+// 必须能改用 IPv6 地址，因此每次探测都把域名解析成具体地址再按协议族挑选。
 type udpTracker struct {
-	base    string
-	addr    string
-	timeout time.Duration
+	base     string
+	host     string
+	port     string
+	timeout  time.Duration
+	families Family
 }
 
 // newUDPTracker 解析 udp:// tracker 地址并构造探测器。
@@ -43,10 +48,51 @@ func newUDPTracker(base string, timeout time.Duration) (*udpTracker, error) {
 	if u.Scheme != "udp" {
 		return nil, fmt.Errorf("tracker 地址 %q 不是 udp 协议", base)
 	}
-	if u.Host == "" {
+	host := u.Hostname()
+	if host == "" {
 		return nil, fmt.Errorf("tracker 地址 %q 缺少主机名", base)
 	}
-	return &udpTracker{base: base, addr: u.Host, timeout: timeout}, nil
+	port := u.Port()
+	if port == "" {
+		return nil, fmt.Errorf("tracker 地址 %q 缺少端口", base)
+	}
+	return &udpTracker{base: base, host: host, port: port, timeout: timeout, families: BothFamilies()}, nil
+}
+
+// targets 返回所有可尝试的 host:port，IPv6 排在前面。
+// 字面量地址直接判断协议族；域名展开全部 A/AAAA 记录，按策略过滤。
+func (t *udpTracker) targets(ctx context.Context) []string {
+	fam := t.families.WithDefaults()
+	if ip := net.ParseIP(t.host); ip != nil {
+		if !fam.allowsFamily(ip) {
+			return nil
+		}
+		return []string{net.JoinHostPort(ip.String(), t.port)}
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(resolveCtx, t.host)
+	if err != nil {
+		return nil
+	}
+	var v6, v4 []string
+	seen := make(map[string]bool)
+	for _, item := range ips {
+		if !fam.allowsFamily(item.IP) {
+			continue
+		}
+		addr := net.JoinHostPort(item.IP.String(), t.port)
+		if seen[addr] {
+			continue
+		}
+		seen[addr] = true
+		if item.IP.To4() == nil {
+			v6 = append(v6, addr)
+			continue
+		}
+		v4 = append(v4, addr)
+	}
+	return append(v6, v4...)
 }
 
 // URL 返回 tracker 地址，用于记录哪些 tracker 真正响应过。
@@ -55,12 +101,36 @@ func (t *udpTracker) URL() string {
 }
 
 // Scrape 通过 BEP 41 的 connect + scrape 两步握手查询 swarm 计数。
+// 域名解析出多个地址时逐个尝试：某一族出口不通不会拖死整条通道。
 func (t *udpTracker) Scrape(ctx context.Context, infoHash string) (int, int, error) {
 	raw, err := decodeInfoHash(infoHash)
 	if err != nil {
 		return 0, 0, err
 	}
-	conn, err := t.dial(ctx)
+	targets := t.targets(ctx)
+	if len(targets) == 0 {
+		return 0, 0, fmt.Errorf("tracker %s 没有可用的 %s 地址", t.base, t.families.WithDefaults().String())
+	}
+	var lastErr error
+	for _, addr := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		seeders, leechers, err := t.scrapeAddr(ctx, addr, raw)
+		if err == nil {
+			return seeders, leechers, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = ctx.Err()
+	}
+	return 0, 0, lastErr
+}
+
+// scrapeAddr 对单个具体地址完成 connect + scrape。
+func (t *udpTracker) scrapeAddr(ctx context.Context, addr string, raw []byte) (int, int, error) {
+	conn, err := t.dial(ctx, addr)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -72,19 +142,21 @@ func (t *udpTracker) Scrape(ctx context.Context, infoHash string) (int, int, err
 	if err != nil {
 		return 0, 0, err
 	}
-	seeders, leechers, err := t.scrape(ctx, conn, connID, raw)
-	if err != nil {
-		return 0, 0, err
-	}
-	return seeders, leechers, nil
+	return t.scrape(ctx, conn, connID, raw)
 }
 
-// dial 建立 UDP 连接，并挂上 ctx 取消时的关闭逻辑，避免读操作一直阻塞到超时。
-func (t *udpTracker) dial(ctx context.Context) (net.Conn, error) {
+// dial 建立 UDP 连接，并按目标地址选 udp4 / udp6。
+func (t *udpTracker) dial(ctx context.Context, addr string) (net.Conn, error) {
+	network := "udp"
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+			network = t.families.WithDefaults().network("udp", ip)
+		}
+	}
 	d := net.Dialer{Timeout: t.timeout}
-	conn, err := d.DialContext(ctx, "udp", t.addr)
+	conn, err := d.DialContext(ctx, network, addr)
 	if err != nil {
-		return nil, fmt.Errorf("连接 %s 失败: %w", t.addr, err)
+		return nil, fmt.Errorf("连接 %s 失败: %w", addr, err)
 	}
 	return conn, nil
 }
@@ -185,7 +257,7 @@ func (t *udpTracker) readPacket(ctx context.Context, conn net.Conn) ([]byte, err
 		// ctx 取消时连接会被主动关闭，此时应报告超时而不是"连接已关闭"。
 		var netErr net.Error
 		if ctx.Err() != nil || (errors.As(err, &netErr) && netErr.Timeout()) {
-			return nil, fmt.Errorf("读取 tracker 响应超时(%s)", t.addr)
+			return nil, fmt.Errorf("读取 tracker 响应超时(%s)", t.base)
 		}
 		return nil, fmt.Errorf("读取 tracker 响应失败: %w", err)
 	}

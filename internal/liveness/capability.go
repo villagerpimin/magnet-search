@@ -28,14 +28,28 @@ type Capability struct {
 	TrackerHTTP bool
 	// TrackerUDP 表示 UDP tracker 探测可用。
 	TrackerUDP bool
-	// DHT 表示 DHT 探测可用。
+	// DHT 表示 DHT 探测可用（任一协议族可用即为 true）。
 	DHT bool
+	// DHTv4 表示通过 IPv4 能问到 DHT 节点。
+	DHTv4 bool
+	// DHTv6 表示通过 IPv6 能问到 DHT 节点。
+	DHTv6 bool
 	// TrackerHTTPReason 说明 HTTP 通道的结论。
 	TrackerHTTPReason string
 	// TrackerUDPReason 说明 UDP 通道的结论。
 	TrackerUDPReason string
 	// DHTReason 说明 DHT 通道的结论。
 	DHTReason string
+	// DHTv4Reason 说明 IPv4 DHT 的结论。
+	DHTv4Reason string
+	// DHTv6Reason 说明 IPv6 DHT 的结论。
+	DHTv6Reason string
+}
+
+// Families 返回可用探测通道对应的协议族策略。
+// IPv4 出口被运营商拦截时，这里会自然退化成 IPv6-only。
+func (c Capability) Families() Family {
+	return Family{IPv4: c.DHTv4, IPv6: c.DHTv6}
 }
 
 // Detect 实测一次网络探测，判断各通道是否真的可用。
@@ -62,7 +76,7 @@ func Detect(ctx context.Context, cfg Config) Capability {
 		cap Capability
 		wg  sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		cap.TrackerHTTP, cap.TrackerHTTPReason = detectHTTP(ctx, cfg, timeout)
@@ -73,9 +87,24 @@ func Detect(ctx context.Context, cfg Config) Capability {
 	}()
 	go func() {
 		defer wg.Done()
-		cap.DHT, cap.DHTReason = detectDHT(ctx, cfg, timeout)
+		cap.DHTv4, cap.DHTv4Reason = detectDHTFamily(ctx, cfg, IPv4Only(), timeout)
+	}()
+	go func() {
+		defer wg.Done()
+		cap.DHTv6, cap.DHTv6Reason = detectDHTFamily(ctx, cfg, IPv6Only(), timeout)
 	}()
 	wg.Wait()
+	cap.DHT = cap.DHTv4 || cap.DHTv6
+	switch {
+	case cap.DHTv4 && cap.DHTv6:
+		cap.DHTReason = "DHT 节点可达（IPv4 + IPv6）"
+	case cap.DHTv4:
+		cap.DHTReason = "DHT 节点可达（仅 IPv4）: " + cap.DHTv6Reason
+	case cap.DHTv6:
+		cap.DHTReason = "DHT 节点可达（仅 IPv6）: " + cap.DHTv4Reason
+	default:
+		cap.DHTReason = "DHT 两族都不可达: " + cap.DHTv4Reason + "; " + cap.DHTv6Reason
+	}
 	return cap
 }
 
@@ -149,17 +178,19 @@ func detectUDP(ctx context.Context, cfg Config, timeout time.Duration) (bool, st
 	return false, "所有 UDP tracker 均不可达: " + strings.Join(errs, "; ")
 }
 
-// detectDHT 检测 DHT 引导节点是否可达。
-func detectDHT(ctx context.Context, cfg Config, timeout time.Duration) (bool, string) {
+// detectDHTFamily 按指定协议族检测 DHT 引导节点是否可达。
+// 只测一族，才能区分"IPv4 被拦截但 IPv6 正常"这种情况。
+func detectDHTFamily(ctx context.Context, cfg Config, family Family, timeout time.Duration) (bool, string) {
 	nodes := cfg.DHTNodes
 	if len(nodes) == 0 {
 		return false, "未配置 DHT 引导节点"
 	}
 	prober := newDHTProber(nodes[:min(len(nodes), detectMaxTargets)], timeout)
+	prober.families = family
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if _, err := prober.Peers(probeCtx, detectInfoHash); err != nil {
-		return false, fmt.Sprintf("DHT 节点不可达: %s", shortError(err))
+		return false, fmt.Sprintf("%s 不可达: %s", family.String(), shortError(err))
 	}
-	return true, "DHT 节点可达"
+	return true, fmt.Sprintf("%s 可达", family.String())
 }

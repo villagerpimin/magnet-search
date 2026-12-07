@@ -155,6 +155,15 @@ func parseArgs(args []string) (*cliOptions, error) {
 			opts.app.ClusterKey = value
 		case "no-probe":
 			opts.app.Probe = false
+		case "ip-family":
+			v := strings.ToLower(strings.TrimSpace(value))
+			if !app.ValidIPFamily(v) {
+				return nil, fmt.Errorf("--ip-family 只支持 auto / ipv4 / ipv6，收到 %q", value)
+			}
+			opts.app.IPFamily = v
+		case "dht-node":
+			// 允许重复指定，累加而不是覆盖
+			opts.app.DHTNodes = append(opts.app.DHTNodes, splitList(value)...)
 		case "no-split":
 			opts.app.SplitQuery = false
 		case "proxy":

@@ -3,6 +3,7 @@ package liveness
 import (
 	"context"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,16 +59,32 @@ func dhtReply(t *testing.T, query []byte, r bencode.Value) []byte {
 	return payload
 }
 
-// compactPeer 生成紧凑格式的 peer：4 字节 IP + 2 字节端口。
+// compactPeer 生成紧凑格式的 peer：4 字节公网 IP + 2 字节端口。
+// 用公网地址是因为探测器会过滤回环与内网地址。
 func compactPeer(ip byte, port uint16) []byte {
 	peer := make([]byte, 6)
-	peer[0] = 127
-	peer[1] = 0
-	peer[2] = 0
+	peer[0] = 8
+	peer[1] = 8
+	peer[2] = 8
 	peer[3] = ip
 	peer[4] = byte(port >> 8)
 	peer[5] = byte(port)
 	return peer
+}
+
+// compactNode 生成一条紧凑节点信息：20 字节 id + 4 字节 IP + 2 字节端口。
+func compactNode(host string, portText string) []byte {
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		port = 0
+	}
+	node := make([]byte, 26)
+	ip := net.ParseIP(host).To4()
+	copy(node[:20], make([]byte, 20))
+	copy(node[20:24], ip)
+	node[24] = byte(port >> 8)
+	node[25] = byte(port)
+	return node
 }
 
 func TestDHTGetPeersCountsPeers(t *testing.T) {
@@ -151,5 +168,64 @@ func TestDHTWithoutNodes(t *testing.T) {
 	prober := newDHTProber(nil, time.Second)
 	if _, err := prober.Peers(context.Background(), testInfoHash); err == nil {
 		t.Fatal("没有引导节点时应当报错")
+	}
+}
+
+// TestDHTIteratesDiscoveredNodes 校验第二轮会去问引导节点返回的邻居：
+// 引导节点只回路由表，peer 必须从邻居节点上问出来。
+func TestDHTIteratesDiscoveredNodes(t *testing.T) {
+	neighbor := startDHTMock(t, func(query []byte) []byte {
+		return dhtReply(t, query, bencode.NewDict(map[string]bencode.Value{
+			"id":    bencode.NewBytes(make([]byte, 20)),
+			"token": bencode.NewBytes(make([]byte, 8)),
+			"values": bencode.NewList([]bencode.Value{
+				bencode.NewBytes(compactPeer(1, 6881)),
+				bencode.NewBytes(compactPeer(2, 6882)),
+			}),
+		}))
+	})
+	host, portStr, err := net.SplitHostPort(neighbor)
+	if err != nil {
+		t.Fatalf("拆分 mock 地址失败: %v", err)
+	}
+	bootstrap := startDHTMock(t, func(query []byte) []byte {
+		return dhtReply(t, query, bencode.NewDict(map[string]bencode.Value{
+			"id":    bencode.NewBytes(make([]byte, 20)),
+			"token": bencode.NewBytes(make([]byte, 8)),
+			"nodes": bencode.NewBytes(compactNode(host, portStr)),
+		}))
+	})
+
+	prober := newDHTProber([]string{bootstrap}, 2*time.Second)
+	// 本地 mock 是回环地址，只有测试允许它进队列
+	prober.allowPrivate = true
+	peers, err := prober.Peers(context.Background(), testInfoHash)
+	if err != nil {
+		t.Fatalf("迭代查询失败: %v", err)
+	}
+	if peers != 2 {
+		t.Fatalf("对等端数量 = %d, 期望 2（来自第二轮邻居查询）", peers)
+	}
+}
+
+// TestDHTFiltersPrivatePeers 校验内网与回环 peer 会被丢弃。
+func TestDHTFiltersPrivatePeers(t *testing.T) {
+	addr := startDHTMock(t, func(query []byte) []byte {
+		peer := make([]byte, 6)
+		peer[0], peer[1], peer[2], peer[3] = 192, 168, 1, 10
+		peer[4], peer[5] = 0x1a, 0xe1
+		return dhtReply(t, query, bencode.NewDict(map[string]bencode.Value{
+			"id":     bencode.NewBytes(make([]byte, 20)),
+			"token":  bencode.NewBytes(make([]byte, 8)),
+			"values": bencode.NewList([]bencode.Value{bencode.NewBytes(peer)}),
+		}))
+	})
+	prober := newDHTProber([]string{addr}, 2*time.Second)
+	peers, err := prober.Peers(context.Background(), testInfoHash)
+	if err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+	if peers != 0 {
+		t.Fatalf("内网 peer 应被过滤，实际计数 %d", peers)
 	}
 }

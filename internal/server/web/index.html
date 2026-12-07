@@ -385,6 +385,23 @@ main { flex: 1; padding: 4px 20px calc(28px + var(--nav-h) + var(--nav-offset) +
 .files li:last-child { border-bottom: none; }
 .files li .fp { min-width: 0; word-break: break-all; font-family: var(--mono); font-size: 11.5px; }
 .files li .fs { color: var(--muted); white-space: nowrap; }
+.files .groups { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.files .gchip {
+  display: inline-flex; align-items: baseline; gap: 5px; padding: 2px 9px;
+  border: 1px solid var(--border); border-radius: 999px; font-size: 11.5px; color: var(--muted);
+}
+.files .gchip b { color: var(--text); font-weight: 600; }
+.files .gsrc { color: var(--muted); font-size: 11.5px; }
+.files .kindtag {
+  display: inline-block; min-width: 34px; margin-right: 6px; padding: 0 5px;
+  border: 1px solid var(--border); border-radius: 4px; font-size: 10.5px; color: var(--muted); text-align: center;
+}
+.files .retry { margin-left: 8px; }
+.searchbar .ghost {
+  background: transparent; color: var(--muted); border: 1px solid var(--border);
+  font-weight: 500; padding: 0 14px;
+}
+.searchbar .ghost:hover { color: var(--text); border-color: var(--accent); filter: none; }
 
 /* ============ 手机端 ============ */
 @media (max-width: 640px) {
@@ -495,6 +512,7 @@ main { flex: 1; padding: 4px 20px calc(28px + var(--nav-h) + var(--nav-offset) +
   <div class="searchbar">
     <input id="q" type="search" placeholder="输入关键词" autocomplete="off" spellcheck="false">
     <button id="go" type="button">搜索</button>
+    <button id="goFresh" class="ghost" type="button" title="忽略服务端缓存重新搜索">刷新</button>
   </div>
   <div class="historybar" id="historyBar" style="display:none">
     <span class="hlabel">最近搜索</span>
@@ -544,6 +562,10 @@ main { flex: 1; padding: 4px 20px calc(28px + var(--nav-h) + var(--nav-offset) +
     </div>
     <div class="grp">
       <label class="toggle"><input id="probe" type="checkbox" checked>网络存活探测</label>
+    </div>
+    <div class="grp">
+      <button class="mini" id="cacheClear" type="button"
+        title="清空服务端缓存：检索结果、磁力文件列表与失败记录。网络恢复后点它可以立刻重搜，不必等缓存过期。">清空缓存</button>
     </div>
     <div class="grp">
       <label class="tip" data-tip="代理地址，留空表示不使用。&#10;&#10;服务启动时带的 --proxy 会自动填在这里，之后的检索与自检都按它走。&#10;「仅境外引擎」= 境内与通用引擎直连、境外引擎优先走代理；「全部引擎」= 所有引擎都优先走代理。&#10;可以填多个，用逗号分隔，失败会自动换下一个。">代理<span class="q">?</span></label>
@@ -1053,24 +1075,30 @@ async function deleteFavorite(f) {
 }
 
 /* ---------- 磁力内容（文件列表） ---------- */
-async function loadFiles(hash) {
+async function loadFiles(hash, refresh = false) {
   const box = $("dFiles");
   if (!box) return;
   if (!hash) { box.innerHTML = ""; return; }
-  if (fileCache.has(hash)) {
+  if (!refresh && fileCache.has(hash)) {
     renderFiles(hash, fileCache.get(hash));
     return;
   }
+  if (refresh) fileCache.delete(hash);
   box.innerHTML = `<h4>文件列表</h4><div class="ftotal"><span class="spinner"></span> 正在读取磁力内容…</div>`;
   try {
-    const resp = await fetch("/api/files?hash=" + encodeURIComponent(hash));
+    let url = "/api/files?hash=" + encodeURIComponent(hash);
+    if (refresh) url += "&refresh=1";
+    const resp = await fetch(url);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || "暂无文件数据");
     fileCache.set(hash, data);
     renderFiles(hash, data);
   } catch (e) {
     if (currentDetail && currentDetail.info_hash === hash) {
-      box.innerHTML = `<h4>文件列表</h4><div class="ftotal">暂无文件数据（${escapeHtml(e.message || "公共缓存未收录")}）</div>`;
+      box.innerHTML = `<h4>文件列表</h4><div class="ftotal">暂无文件数据（${escapeHtml(e.message || "镜像与对等端都没拿到")}）
+        <button class="mini retry" type="button" data-retry="${hash}">重试</button></div>`;
+      const btn = box.querySelector("[data-retry]");
+      if (btn) btn.onclick = () => loadFiles(hash, true);
     }
   }
 }
@@ -1080,12 +1108,23 @@ function renderFiles(hash, meta) {
   if (!box || !currentDetail || currentDetail.info_hash !== hash) return;
   const files = meta.files || [];
   const total = meta.total_bytes ? fmtSize(meta.total_bytes) : "-";
-  let html = `<h4>文件列表 <span class="ftotal">共 ${meta.file_count || files.length} 个 · ${total}</span></h4>`;
+  const sourceName = { cache: "本地缓存", mirror: "种子镜像", dht: "对等端（DHT）" }[meta.source] || "";
+  let html = `<h4>文件列表 <span class="ftotal">共 ${meta.file_count || files.length} 个 · ${total}` +
+    (sourceName ? ` · 来源 ${sourceName}` : "") + `</span></h4>`;
   if (!files.length) {
     box.innerHTML = html + `<div class="ftotal">种子里没有文件信息</div>`;
     return;
   }
-  html += `<ul>${files.map((f) => `<li><span class="fp">${escapeHtml(f.path)}</span><span class="fs">${fmtSize(f.size_bytes)}</span></li>`).join("")}</ul>`;
+  const groups = meta.groups || [];
+  if (groups.length) {
+    html += `<div class="groups">` + groups.map((g) =>
+      `<span class="gchip">${escapeHtml(g.label || g.kind)} <b>${g.count}</b> · ${fmtSize(g.size_bytes)}</span>`
+    ).join("") + `</div>`;
+  }
+  html += `<ul>` + files.map((f) => {
+    const tag = f.kind_label ? `<span class="kindtag">${escapeHtml(f.kind_label)}</span>` : "";
+    return `<li><span class="fp">${tag}${escapeHtml(f.path)}</span><span class="fs">${fmtSize(f.size_bytes)}</span></li>`;
+  }).join("") + `</ul>`;
   if (meta.truncated) html += `<div class="ftotal">文件过多，仅显示前 ${files.length} 个</div>`;
   box.innerHTML = html;
 }
@@ -1200,11 +1239,12 @@ function addPageHint(page) {
 }
 
 /* ---------- 搜索 ---------- */
-async function search(page = 1, useSnapshot = false) {
+async function search(page = 1, useSnapshot = false, fresh = false) {
   if (page === 1 && !useSnapshot) {
     const q = $("q").value.trim();
     if (!q) return;
-    searchState = { query: q, params: snapshotParams(q) };
+    // fresh = 忽略服务端缓存重搜，只作用于这次检索的第一页
+    searchState = { query: q, params: snapshotParams(q), fresh };
   } else if (!searchState) {
     return;
   }
@@ -1236,7 +1276,11 @@ async function search(page = 1, useSnapshot = false) {
 // streamSearch 用 SSE 边搜边出：引擎一完成就报进度，结果一条条上屏。
 function streamSearch(seq) {
   return new Promise((resolve) => {
-    const es = new EventSource("/api/search/stream?" + pageParams(1).toString());
+    const params = pageParams(1);
+    if (searchState && searchState.fresh) params.set("refresh", "1");
+    const es = new EventSource("/api/search/stream?" + params.toString());
+    // 刷新只对本次第一页生效，翻页仍然复用这次检索的结果池
+    if (searchState) searchState.fresh = false;
     stream = es;
     resetLive();
     engineProgress = {};
@@ -1359,8 +1403,15 @@ function renderStatus(data) {
   const per = Object.entries(data.per_engine || {}).map(([k, v]) => `${k} ${v}`).join(" · ");
   if (per) bits.push(`<span>${per}</span>`);
   if (!data.probe_available && data.probe_reason) bits.push(`<span class="warn">${data.probe_reason}</span>`);
+  if (data.families) bits.push(`<span title="存活探测实际使用的出口协议族">探测 ${data.families}</span>`);
   if (data.failures && data.failures.length) {
     bits.push(`<span class="warn">${data.failures.map((f) => f.engine).join(" ")} 失败</span>`);
+  }
+  if (data.cached) {
+    const label = data.partial ? "缓存结果不完整" : "来自缓存";
+    bits.push(`<span class="warn" title="点顶部「刷新」可忽略缓存重新检索">${label}</span>`);
+  } else if (data.partial) {
+    bits.push(`<span class="warn">结果可能不完整，可点「刷新」补全</span>`);
   }
   s.innerHTML = bits.join("");
 }
@@ -1697,6 +1748,29 @@ async function applySettings() {
   if (ok) toast($("proxy").value.trim() ? "已应用代理：" + $("proxy").value.trim() : "已关闭代理");
 }
 
+// clearServerCache 清空服务端缓存（检索结果、文件列表、失败记录），
+// 同时丢掉浏览器里的文件列表缓存，之后打开详情会重新拉取。
+async function clearServerCache() {
+  try {
+    const resp = await fetch("/api/cache/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: "all" }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || "清空失败");
+    fileCache.clear();
+    const c = data.cleared || {};
+    const parts = [];
+    if (c.search != null) parts.push(`检索 ${c.search}`);
+    if (c.files != null) parts.push(`文件 ${c.files}`);
+    if (c.file_misses != null) parts.push(`失败记录 ${c.file_misses}`);
+    toast(parts.length ? `缓存已清空（${parts.join("，")}）` : "缓存已清空");
+  } catch (e) {
+    toast(e.message || "清空缓存失败");
+  }
+}
+
 /* ---------- 登录与账号 ---------- */
 async function loadAuth() {
   try {
@@ -1920,6 +1994,12 @@ window.addEventListener("orientationchange", hideTip);
 
 /* ---------- 事件绑定 ---------- */
 $("go").onclick = () => search(1);
+// 刷新 = 忽略服务端缓存重跑这次检索，网络恢复后不必等缓存过期
+$("goFresh").onclick = () => {
+  if (!$("q").value.trim()) return;
+  search(1, false, true);
+};
+$("cacheClear").onclick = clearServerCache;
 $("perPage").onchange = () => {
   savePrefs();
   if (searchState) {

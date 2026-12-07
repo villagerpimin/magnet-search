@@ -87,6 +87,11 @@ type Config struct {
 	ClusterKey string `yaml:"cluster_key"`
 	// Probe 是否启用 tracker/DHT 存活探测
 	Probe bool `yaml:"probe"`
+	// IPFamily 强制探测使用的协议族：auto 按实测结果自动选择，ipv4 / ipv6 强制单族。
+	// IPv4 出口被运营商拦截、只有 IPv6 可用时填 ipv6。
+	IPFamily string `yaml:"ip_family"`
+	// DHTNodes 自定义 DHT 引导节点，支持域名与 [IPv6]:端口 字面量；留空使用内置列表。
+	DHTNodes []string `yaml:"dht_nodes"`
 	// Category 分类过滤
 	Category string `yaml:"category"`
 	// SplitQuery 是否把查询拆成独立关键词分别检索
@@ -139,6 +144,7 @@ func defaults() *Config {
 		PerCluster:     app.DefaultPerCluster,
 		ClusterKey:     "resolution",
 		Probe:          true,
+		IPFamily:       app.IPFamilyAuto,
 		SplitQuery:     true,
 		MaxQueryTerms:  app.DefaultMaxQueryTerms,
 		Database: Database{
@@ -226,6 +232,9 @@ func (c *Config) validate() error {
 	if (strings.TrimSpace(c.ProxyUsername) == "") != (c.ProxyPassword == "") {
 		return fmt.Errorf("proxy_username 与 proxy_password 需要同时填写")
 	}
+	if !app.ValidIPFamily(c.IPFamily) {
+		return fmt.Errorf("ip_family 只支持 auto / ipv4 / ipv6，当前为 %q", c.IPFamily)
+	}
 	if c.Account.Password != "" && len(c.Account.Password) < 6 {
 		return fmt.Errorf("account.password 至少 6 位")
 	}
@@ -247,6 +256,8 @@ func (c *Config) Options() app.Options {
 		PerCluster:     c.PerCluster,
 		ClusterKey:     c.ClusterKey,
 		Probe:          c.Probe,
+		IPFamily:       c.IPFamily,
+		DHTNodes:       c.DHTNodes,
 		SplitQuery:     c.SplitQuery,
 		MaxQueryTerms:  c.MaxQueryTerms,
 		Proxy:          c.Proxy,

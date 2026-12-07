@@ -21,6 +21,18 @@ func Decode(data []byte) (Value, error) {
 	return v, nil
 }
 
+// DecodePrefix 解析数据开头的一个 bencode 值，并返回它占用的字节数。
+// 用于扩展协议这类"bencode 字典后面紧跟裸字节"的报文：
+// Decode 要求整段数据被一个值完整消费，做不到这件事。
+func DecodePrefix(data []byte) (Value, int, error) {
+	d := &decoder{data: data}
+	v, err := d.value(0)
+	if err != nil {
+		return Value{}, 0, err
+	}
+	return v, d.pos, nil
+}
+
 // decoder 是 bencode 解析器，pos 记录当前读取位置。
 type decoder struct {
 	data []byte

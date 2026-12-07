@@ -58,13 +58,21 @@ msearch serve                        # 读 ./config.yaml，按里面的 addr 监
 
 **流式返回**：搜索与引擎自检都走 SSE，**拿到一个就出一个**，不用等最慢的引擎：
 
-- 检索过程中结果逐条上屏，状态栏实时显示各引擎进度（`apibay 100 · rutor 34 · solidtorrents 失败`）；
+- 检索过程中结果逐条上屏，状态栏实时显示各引擎进度（`apibay 100 · rutor 34 · tpb 失败`）；
 - 引擎自检同理，谁先返回先点亮谁的状态点，"可用 n / 共 m"实时跳动；
 - 中途只显示**已通过最终判定**的条目（死链、最少对等端、最低置信度当场剔除），
   不会先给用户一个随后会被丢弃的结果；
 - 全部引擎结束并完成存活探测后，再按最终分数与死链策略重排一次并给出分页。
 
 翻页走普通接口，服务端把整份结果池缓存 30 分钟，翻页与切换每页条数都命中同一份缓存，秒回。
+
+**缓存与刷新**：结果统一缓存 30 分钟，有没有引擎失败都按同一时长缓存。
+数据不全时用下面两种方式立刻丢弃缓存重来：
+
+- 搜索框右侧的「刷新」按钮（`?refresh=1`）：忽略缓存重跑这一次检索；
+- 筛选栏的「清空缓存」按钮（`POST /api/cache/clear`）：清空检索结果、文件列表与失败记录。
+
+命中缓存时状态栏会显示「来自缓存」或「缓存结果不完整」，点「刷新」即可补全。
 
 **代理**：配置文件里的 `proxy` 会**自动填进界面的代理框**，开箱即用；
 界面上可随时改（留空 = 不用代理），并选择作用范围——「仅境外引擎」或「全部引擎」，
@@ -122,15 +130,22 @@ msearch serve                        # 读 ./config.yaml，按里面的 addr 监
 - 收藏与历史一样按账号隔离；未要求登录时归属到 `user_id = 0`；
 - 数据库未启用时点击下栏「收藏」会提示需要启用数据库。
 
-**磁力内容（文件列表）**：详情抽屉会按 info hash 从公共种子缓存拉取 `.torrent`，
-解析出种子名称、文件总数、总大小与逐个文件列表；公共缓存没有收录时显示"暂无文件数据"，
-不影响搜索、复制磁力与收藏。解析结果在服务端缓存 30 分钟。
+**磁力内容（文件列表）**：详情抽屉按 info hash 取种子元数据，两条通路依次尝试——
+
+1. 公共种子缓存（itorrents.net / itorrents.org）的 `.torrent`；
+2. 都不行时走 **DHT + BEP 9 `ut_metadata`**：从 DHT 找到正在做种的 peer，连上去把 info 字典拉回来，
+   并用 SHA1 校验哈希。
+
+拿到元数据后展示种子名称、文件总数、总大小与逐个文件列表，并按扩展名把文件分类汇总：
+**视频 / 音频 / 图片 / 压缩包与镜像 / 文档与字幕 / 软件与安装包 / 其他**，每个分类给出文件数与总大小，
+每个文件行前带类型标签。两条通路都失败时记 10 分钟负缓存并显示「重试」按钮，用户也可以点
+「清空缓存」立刻重试；成功结果缓存 30 分钟。
 
 接口（供二次开发）：
 
 | 接口 | 说明 |
 |---|---|
-| `GET /api/search?q=...&limit=20&engines=a,b&dead_filter=hide&probe=1` | 搜索，返回排序结果与分数分项 |
+| `GET /api/search?q=...&limit=20&engines=a,b&dead_filter=hide&probe=1` | 搜索，返回排序结果、分数分项与 `cached` / `partial` 标记；加 `refresh=1` 绕过结果缓存 |
 | `GET /api/search/stream?...` | 同上，但以 SSE 流式推送（`engine` / `result` / `done` 事件） |
 | `GET /api/engines` | 引擎清单 |
 | `GET /api/check` | 逐个引擎的可达性自检（并发） |
@@ -150,7 +165,8 @@ msearch serve                        # 读 ./config.yaml，按里面的 addr 监
 | `DELETE /api/favorites?hash=...` | 按 info hash 取消收藏（搜索卡片上的星标） |
 | `PUT /api/favorites/{id}` | 修改收藏标题与备注，body 为 `{"title":"…","note":"…"}` |
 | `DELETE /api/favorites/{id}` | 按 ID 删除收藏 |
-| `GET /api/files?hash=...` | 读取磁力内容：种子名称、总大小与文件列表；公共缓存未收录时返回 404 |
+| `GET /api/files?hash=...` | 读取磁力内容：种子名称、总大小、文件列表与按类型汇总（`groups`），`source` 标明来自 `cache` / `mirror` / `dht`；加 `refresh=1` 绕过缓存。两条通路都拿不到时返回 404 |
+| `POST /api/cache/clear` | 清空服务端缓存，body 为 `{"scope":"all"}`（可选 `search` / `files`），返回各缓存被清掉的条数 |
 
 搜索接口另外支持 `per_page`（每页条数，默认 20）与 `page`（页码，从 1 开始），
 返回体含 `total`、`page`、`per_page`、`total_pages`、`pool_size`。
@@ -290,8 +306,10 @@ account:
 | `yts` | overseas | JSON API | 电影，带画质与做种数 |
 | `rutor` | overseas | HTML | 俄文站，提供每条 S/L/C 统计 |
 | `tokyotosho` | overseas | RSS / HTML | 东京所 tracker，逐条给 S/L/C |
-| `solidtorrents` | overseas | HTML | 与 bitsearch 同模板 |
 | `knaben` | overseas | HTML | 逐条给出"最近确认时间"，是比做种数更硬的存活信号 |
+| `tpb` | overseas | HTML | The Pirate Bay 镜像页，与 apibay 同索引，接口被拦截时的独立通道 |
+| `animetosho` | overseas | HTML | 动漫种子，标题保留字幕组原名，带精确字节数与 S/L |
+| `eztv` | overseas | JSON API | 最新剧集，接口无关键词参数，按标题本地过滤 |
 | `dmhy` | domestic | **RSS** | 动漫花园，enclosure 直接给磁力，中文动漫资源 |
 | `mikan` | domestic | RSS + `.torrent` | 蜜柑计划，RSS 给种子下载地址，服务解析 info hash |
 | `acgrip` | domestic | RSS + `.torrent` | ACG.RIP，下载种子解析 info hash，中文动漫资源 |
@@ -332,7 +350,9 @@ account:
    DOMAIN-SUFFIX,nyaa.si,PROXY
    DOMAIN-SUFFIX,sukebei.nyaa.si,PROXY
    DOMAIN-SUFFIX,btdig.com,PROXY
-   DOMAIN-SUFFIX,solidtorrents.to,PROXY
+   DOMAIN-SUFFIX,animetosho.org,PROXY
+   DOMAIN-SUFFIX,eztvx.to,PROXY
+   DOMAIN-SUFFIX,thepiratebay10.xyz,PROXY
    DOMAIN-SUFFIX,magnetdl.com,PROXY
    DOMAIN-SUFFIX,1337x.to,PROXY
    DOMAIN-SUFFIX,yts.mx,PROXY
@@ -362,6 +382,29 @@ proxy_password: "pass"
 
 > 出口节点质量决定成败：实测同一 URL 经代理连续 8 次只有 4 次成功，
 > 所以客户端内置了**多代理链 + 指数退避重试**，`--proxy a,b` 可配多个出口轮换。
+
+## IPv4 / IPv6 出口
+
+实际网络里经常出现"只有一族能出网"：运营商拦截 IPv4、或本机 TUN/VPN 只转发 IPv6。
+探测与文件列表的 peer 连接都按协议族处理：
+
+- 能力探测**按族分别测 DHT**（IPv4 一个探测器、IPv6 一个），只把能应答的那一族交给后续探测，
+  IPv4 被拦截时不会把 32 次查询的时间耗在必然超时的 v4 地址上。
+- DHT 支持 BEP 32：`nodes6`（38 字节紧凑节点）与 18 字节紧凑 peer 都能解析，
+  迭代查询按目标地址选 `udp4` / `udp6`；IPv6 的 ULA、链路本地与组播地址会被过滤。
+- UDP tracker 把域名解析成全部 A/AAAA 记录，按可用协议族逐个尝试；
+  也直接支持 `udp://[2001:db8::1]:6969/announce` 这种 IPv6 字面量。
+- 文件列表的 `ut_metadata` 连接复用检索时确认的协议族，只连可用族的 peer。
+- 想固定单族：配置 `ip_family: ipv6`（或命令行 `--ip-family ipv6`）。
+  DNS 只给 A 记录时，可以用 `dht_nodes` 直接写 IPv6 引导节点：
+
+  ```yaml
+  ip_family: ipv6
+  dht_nodes:
+    - "[2001:db8::1]:6881"
+  ```
+
+- HTTP 引擎仍受站点是否提供 AAAA 限制：只有 A 记录的站点在纯 IPv6 出口下不可达，需要代理。
 
 ## 死链过滤怎么工作
 
@@ -406,8 +449,8 @@ swarmSize = min(1, log2(1+做种数)/log2(201)) * 置信度
 |---|---|
 | 搜索引擎 | apibay / bitsearch / rutor / tokyotosho / bt4g / nyaa / yts / dmhy / mikan / acgrip / torrentscsv 均可用 |
 | HTTP tracker | 不可达（`tracker.torrentbay.net`、`tracker.gbitt.info`、`tracker.torrent.eu.org` 等全部超时） |
-| UDP tracker | 不可达（出站 UDP 被 TUN 代理阻断） |
-| DHT | 不可达 |
+| UDP tracker | 不可达（出站 UDP 被 TUN 代理阻断，IPv4/IPv6 都一样） |
+| DHT | 不可达（同上；换成能出 UDP 的网络即可，`ip_family` 会自动选可用的那一族） |
 
 因此本机默认走**元数据判定**：`msearch` 会先做一次能力探测（<8 秒），
 探测不可用时直接降级，不做无谓等待，并在 `--verbose` 下说明原因。
@@ -435,9 +478,10 @@ docs/SPEC.md        判定与排序的设计规格（含阈值依据与失败模
 - tracker/DHT 被阻断时无法区分"资源已死"与"没人索引它"，此时判定只到"冷门/活跃"这一层。
 - 相关度以英文/数字词元为主，中文查询命中日文或英文标题时依赖**引擎自身的排序位置**兜底
   （引擎的索引里通常带中文别名），跨语种文本相似度不做硬匹配。
-- `1337x` 与 `magnetdl` 暂未接入：前者搜索页被 Cloudflare 全站挑战，后者需要先取一次性
-  JWT 才能拿到真实搜索地址。
-- 文件列表依赖公共种子缓存（itorrents.net / itorrents.org）；很新的种子或冷门种子可能尚未收录，
-  此时详情里显示"暂无文件数据"，不影响磁力本身。
+- `1337x`、`magnetdl`、`btdig`、`btsow`、`torrentkitty` 暂未接入：
+  前两者分别是 Cloudflare 挑战与一次性 JWT，btdig 在本机不可达，btsow 与 torrentkitty
+  只回 Cloudflare 的 JS 挑战页（纯 HTTP 客户端拿不到结果）。
+- 文件列表先查公共种子缓存（itorrents.net / itorrents.org），没有时走 DHT + BEP 9 从 peer 抓取。
+  两条通路都失败（种子已无人在线、peer 不支持扩展协议）时显示"暂无文件数据"，不影响磁力本身。
 - `mikan` / `acgrip` 需要先下载 `.torrent` 才能得到 info hash，比纯 RSS 引擎慢一些，
   单次检索最多解析 24 条。

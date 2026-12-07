@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,6 +65,22 @@ func round3(f float64) float64 {
 // magnetTrackers 提取磁力链接中的 tracker 地址。
 func magnetTrackers(uri string) []string {
 	return magnet.Trackers(uri)
+}
+
+// refreshRequested 判断本次检索是否要求绕过结果缓存。
+// 支持 refresh=1 与 nocache=1 两种写法，用户在网络恢复后可以立刻重搜而不必等缓存过期。
+func refreshRequested(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	q := r.URL.Query()
+	for _, key := range []string{"refresh", "nocache"} {
+		switch strings.ToLower(strings.TrimSpace(q.Get(key))) {
+		case "1", "true", "yes", "on":
+			return true
+		}
+	}
+	return false
 }
 
 // parseBool 解析布尔查询参数。

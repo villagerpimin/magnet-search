@@ -93,14 +93,17 @@ func (s *Server) handleSearchStream(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
 
-	// 同一组参数的检索结果已经缓存时直接返回，避免翻页或换每页条数时重跑网络检索
+	// 同一组参数的检索结果已经缓存时直接返回，避免翻页或换每页条数时重跑网络检索；
+	// refresh=1 时跳过缓存，让网络抖动留下的残缺结果能立刻重搜。
 	key := searchCacheKey(opts)
-	if out, ok := s.cache.get(key); ok {
-		if page == 1 {
-			s.recordHistory(r, opts.Query)
+	if !refreshRequested(r) {
+		if out, _, ok := s.cache.get(key); ok {
+			if page == 1 {
+				s.recordHistory(r, opts.Query)
+			}
+			sse.send("done", buildSearchResponse(out, perPage, page, time.Now(), true))
+			return
 		}
-		sse.send("done", buildSearchResponse(out, perPage, page, time.Now()))
-		return
 	}
 
 	now := time.Now()
@@ -124,6 +127,7 @@ func (s *Server) handleSearchStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.rememberFamilies(out.Families)
 	// 客户端中途断开时结果可能不完整，不能写进缓存
 	if r.Context().Err() == nil {
 		s.cache.put(key, out)
@@ -131,7 +135,7 @@ func (s *Server) handleSearchStream(w http.ResponseWriter, r *http.Request) {
 
 	// 全部引擎结束并完成存活探测后，给出最终的排序与分页信息。
 	// 先记录检索再发 done，前端收到 done 后立刻刷新搜索历史时才能读到这一条。
-	final := buildSearchResponse(out, perPage, page, time.Now())
+	final := buildSearchResponse(out, perPage, page, time.Now(), false)
 	s.logSearch(r, opts, len(out.Results), out.Elapsed)
 	sse.send("done", final)
 }

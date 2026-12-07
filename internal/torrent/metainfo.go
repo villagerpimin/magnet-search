@@ -28,6 +28,10 @@ type File struct {
 	Path string `json:"path"`
 	// SizeBytes 文件字节数
 	SizeBytes int64 `json:"size_bytes"`
+	// Kind 文件类型（视频/音频/图片/压缩包/文档/软件/其他）
+	Kind Kind `json:"kind"`
+	// KindLabel 类型中文名，直接给界面用
+	KindLabel string `json:"kind_label"`
 }
 
 // Metainfo 是从 .torrent 中提取的展示信息。
@@ -42,6 +46,8 @@ type Metainfo struct {
 	Files []File `json:"files"`
 	// FileCount 文件总数（截断前）
 	FileCount int `json:"file_count"`
+	// Groups 按类型汇总的文件数与大小，统计范围覆盖全部文件（不受截断影响）
+	Groups []Group `json:"groups"`
 	// Truncated 文件列表是否被截断
 	Truncated bool `json:"truncated"`
 	// Trackers 种子自带的 tracker 地址
@@ -81,18 +87,22 @@ func Parse(data []byte) (*Metainfo, error) {
 			if path == "" {
 				path = fmt.Sprintf("文件 %d", len(meta.Files)+1)
 			}
-			meta.Files = append(meta.Files, File{Path: path, SizeBytes: length})
+			kind := KindOf(path)
+			meta.Files = append(meta.Files, File{Path: path, SizeBytes: length, Kind: kind, KindLabel: kind.Label()})
 			if length > 0 {
 				meta.TotalBytes += length
 			}
 		}
 	} else if length, ok := bencode.Int(info, "length"); ok {
-		meta.Files = append(meta.Files, File{Path: meta.Name, SizeBytes: length})
+		kind := KindOf(meta.Name)
+		meta.Files = append(meta.Files, File{Path: meta.Name, SizeBytes: length, Kind: kind, KindLabel: kind.Label()})
 		if length > 0 {
 			meta.TotalBytes = length
 		}
 	}
 
+	// 分类汇总覆盖全部文件，先算再截断，避免文件多时统计被截掉一截
+	meta.Groups = groupFiles(meta.Files)
 	meta.FileCount = len(meta.Files)
 	if len(meta.Files) > MaxFiles {
 		meta.Files = meta.Files[:MaxFiles]
@@ -102,6 +112,21 @@ func Parse(data []byte) (*Metainfo, error) {
 		meta.Files = []File{}
 	}
 	return meta, nil
+}
+
+// ParseInfo 从 info 字典的原始字节构造元数据。
+// BEP 9 抓回来的就是这段字节，没有外层 seed 文件结构，这里补一层最小字典再复用 Parse，
+// info hash 仍然对原始字节计算，因此结果与完整种子一致。
+func ParseInfo(rawInfo []byte) (*Metainfo, error) {
+	if len(rawInfo) == 0 {
+		return nil, errors.New("info 字典为空")
+	}
+	wrapped := make([]byte, 0, len(rawInfo)+8)
+	wrapped = append(wrapped, 'd')
+	wrapped = append(wrapped, []byte("4:info")...)
+	wrapped = append(wrapped, rawInfo...)
+	wrapped = append(wrapped, 'e')
+	return Parse(wrapped)
 }
 
 // torrentTrackers 读取种子自带的 announce 与 announce-list，去重后返回。

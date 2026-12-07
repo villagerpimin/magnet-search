@@ -9,8 +9,7 @@ import (
 
 // skipIfUnreachable 在站点被本机网络拦截时跳过测试。
 //
-// nyaa.si 与 solidtorrents.to 在本机是 SNI 级别阻断，
-// 表现为 TLS 握手被重置或连接超时，而不是 HTTP 状态码，
+// nyaa.si 在本机是 SNI 级别阻断，
 // 因此这里按网络错误特征判断，而不是只看 403。
 func skipIfUnreachable(t *testing.T, err error) {
 	t.Helper()
@@ -44,13 +43,15 @@ func skipIfUnreachable(t *testing.T, err error) {
 	t.Fatalf("搜索失败: %v", err)
 }
 
-// TestOverseasEnginesRegistered 校验四个境外引擎都注册进了引擎表。
+// TestOverseasEnginesRegistered 校验境外引擎都注册进了引擎表。
 func TestOverseasEnginesRegistered(t *testing.T) {
 	reg := NewRegistry()
 	RegisterBt4g(reg)
 	RegisterNyaa(reg)
 	RegisterYts(reg)
-	RegisterSolidtorrents(reg)
+	RegisterTpb(reg)
+	RegisterAnimeTosho(reg)
+	RegisterEztv(reg)
 
 	cases := []struct {
 		name        string
@@ -60,7 +61,9 @@ func TestOverseasEnginesRegistered(t *testing.T) {
 		{"bt4g", RegionOverseas, "BT4G 磁力搜索（RSS 接口，绕过 Cloudflare）"},
 		{"nyaa", RegionOverseas, "nyaa.si 动漫音频资源搜索（RSS 优先）"},
 		{"yts", RegionOverseas, "YTS 电影种子搜索（JSON 接口）"},
-		{"solidtorrents", RegionOverseas, "solidtorrents.to 磁力搜索"},
+		{"tpb", RegionOverseas, "The Pirate Bay 镜像页（HTML，与 apibay 同索引）"},
+		{"animetosho", RegionOverseas, "Anime Tosho 动漫种子搜索（精确大小与做种数）"},
+		{"eztv", RegionOverseas, "EZTV 最新剧集（JSON 接口，标题本地过滤）"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

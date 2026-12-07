@@ -7,7 +7,7 @@ import (
 )
 
 // version 是程序版本号。
-const version = "2.1.3"
+const version = "2.1.4"
 
 func main() {
 	args := os.Args[1:]

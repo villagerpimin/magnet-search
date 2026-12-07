@@ -95,6 +95,19 @@ cluster_key: resolution
 # 探测通道不通时会自动跳过，只用引擎元数据判定。
 probe: true
 
+# 探测走哪个 IP 协议族：
+#   auto = 启动后实测，自动只用能出网的那一族（默认）
+#   ipv4 = 强制只用 IPv4
+#   ipv6 = 强制只用 IPv6（IPv4 被运营商拦截、只有 IPv6 出口正常时填这个）
+# 强制单族时不会再去撞另一族必然超时的地址，探测与文件列表的 peer 连接都只走这一族。
+ip_family: auto
+
+# DHT 引导节点，留空使用内置列表（dht.transmissionbt.com 等）。
+# 支持域名与 IPv6 字面量；网络里 DNS 只给 A 记录时，直接写 IPv6 地址最稳。
+# dht_nodes:
+#   - "dht.transmissionbt.com:6881"
+#   - "[2001:db8::1]:6881"
+
 # 分类过滤，由各引擎自行解释，留空表示不过滤。
 category: ""
 

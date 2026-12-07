@@ -49,6 +49,9 @@ type Config struct {
 	EnableUDP bool
 	// EnableDHT 是否启用 DHT 探测。
 	EnableDHT bool
+	// Families 允许使用的 IP 协议族，零值表示两族都尝试。
+	// IPv4 出口被运营商拦截时设为 IPv6-only，探测就不会把时间耗在必然超时的 v4 地址上。
+	Families Family
 	// Client 共享的 HTTP 客户端，为 nil 时内部自建直连客户端。
 	// 注意共享客户端对同一 host 有最小请求间隔，批量探测前可以调低这个间隔。
 	Client *httpx.Client
@@ -118,13 +121,16 @@ func buildProbes(cfg Config) ([]trackerProbe, []dhtProbe) {
 			if err != nil {
 				continue
 			}
+			t.families = cfg.Families.WithDefaults()
 			trackers = append(trackers, t)
 		}
 	}
 
 	var dhts []dhtProbe
 	if cfg.EnableDHT {
-		dhts = append(dhts, newDHTProber(cfg.DHTNodes, timeout))
+		prober := newDHTProber(cfg.DHTNodes, timeout)
+		prober.families = cfg.Families.WithDefaults()
+		dhts = append(dhts, prober)
 	}
 	return trackers, dhts
 }

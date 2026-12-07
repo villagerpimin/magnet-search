@@ -116,6 +116,12 @@ func ParseSize(s string) int64 {
 		multiplier, s = 1<<30, strings.TrimSuffix(s, "GB")
 	case strings.HasSuffix(s, "MB"):
 		multiplier, s = 1<<20, strings.TrimSuffix(s, "MB")
+	case strings.HasSuffix(s, "TIB"):
+		multiplier, s = 1<<40, strings.TrimSuffix(s, "TIB")
+	case strings.HasSuffix(s, "GIB"):
+		multiplier, s = 1<<30, strings.TrimSuffix(s, "GIB")
+	case strings.HasSuffix(s, "MIB"):
+		multiplier, s = 1<<20, strings.TrimSuffix(s, "MIB")
 	case strings.HasSuffix(s, "KIB"):
 		multiplier, s = 1<<10, strings.TrimSuffix(s, "KIB")
 	case strings.HasSuffix(s, "KB"):

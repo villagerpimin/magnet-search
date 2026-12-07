@@ -17,6 +17,7 @@ import (
 
 	"github.com/pigzhu/magnet-search/internal/app"
 	"github.com/pigzhu/magnet-search/internal/engine"
+	"github.com/pigzhu/magnet-search/internal/liveness"
 	"github.com/pigzhu/magnet-search/internal/store"
 )
 
@@ -47,6 +48,11 @@ type Server struct {
 	settings Settings
 	// settingsMu 保护 settings
 	settingsMu sync.RWMutex
+	// familiesMu 保护 families
+	familiesMu sync.RWMutex
+	// families 最近一次存活探测确认可用的 IP 协议族。
+	// 文件列表的 DHT 抓取复用它：IPv4 出口不通时就不会把预算耗在 v4 peer 上。
+	families liveness.Family
 	// store 检索记录与账号的存储，nil 表示未启用数据库
 	store *store.Store
 	// authSecret 会话签名密钥
@@ -112,6 +118,30 @@ func New(defaults app.Options, st *store.Store, dbSettings store.AppSettings) *S
 	}
 }
 
+// rememberFamilies 记录本次探测确认可用的协议族，零值（未知）不覆盖已有结论。
+func (s *Server) rememberFamilies(f liveness.Family) {
+	if f.IsZero() {
+		return
+	}
+	s.familiesMu.Lock()
+	s.families = f
+	s.familiesMu.Unlock()
+}
+
+// currentFamilies 返回当前可用的协议族，未知时按两族都尝试。
+// 配置里强制了协议族（ip_family）时以配置为准。
+func (s *Server) currentFamilies() liveness.Family {
+	if forced := s.defaults.ForcedFamilies(); !forced.IsZero() {
+		return forced
+	}
+	s.familiesMu.RLock()
+	defer s.familiesMu.RUnlock()
+	if s.families.IsZero() {
+		return liveness.BothFamilies()
+	}
+	return s.families
+}
+
 // Handler 返回 HTTP 处理器。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -138,6 +168,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/favorites", s.requireAuth(s.handleFavorites))
 	mux.HandleFunc("/api/favorites/", s.requireAuth(s.handleFavoriteItem))
 	mux.HandleFunc("/api/files", s.requireAuth(s.handleFiles))
+	mux.HandleFunc("/api/cache/clear", s.requireAuth(s.handleCacheClear))
 
 	return mux
 }
@@ -233,6 +264,53 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "只支持 GET 与 POST"})
 	}
+}
+
+// cacheClearRequest 是清空缓存的请求体。
+// scope 支持 search（检索结果）、files（磁力文件列表）与 all（默认）。
+type cacheClearRequest struct {
+	Scope string `json:"scope"`
+}
+
+// handleCacheClear 清空服务端缓存，并返回各类缓存被清掉的条数。
+// 用途是网络恢复后立即重试：残缺的检索结果与"暂无文件数据"的负缓存都能手动丢弃，
+// 不必等 TTL 到期。
+func (s *Server) handleCacheClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "只支持 POST"})
+		return
+	}
+	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+	if r.Body != nil {
+		var in cacheClearRequest
+		if err := json.NewDecoder(r.Body).Decode(&in); err == nil {
+			if v := strings.ToLower(strings.TrimSpace(in.Scope)); v != "" {
+				scope = v
+			}
+		}
+	}
+	cleared := make(map[string]int, 3)
+	switch scope {
+	case "search":
+		cleared["search"] = s.cache.clear()
+	case "files":
+		files, misses := s.torrents.clear()
+		cleared["files"], cleared["file_misses"] = files, misses
+	case "all", "":
+		cleared["search"] = s.cache.clear()
+		files, misses := s.torrents.clear()
+		cleared["files"], cleared["file_misses"] = files, misses
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scope 只支持 search / files / all"})
+		return
+	}
+	searchTotal, searchPartial := s.cache.size()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cleared":        cleared,
+		"scope":          scope,
+		"search_cached":  searchTotal,
+		"search_partial": searchPartial,
+	})
 }
 
 // engineHealth 是单个引擎的自检结果。
@@ -380,6 +458,12 @@ type searchResponse struct {
 	TotalPages int `json:"total_pages"`
 	// PoolSize 本次检索实际取回的结果池大小
 	PoolSize int `json:"pool_size"`
+	// Cached 本次响应是否直接来自检索缓存
+	Cached bool `json:"cached"`
+	// Partial 这份结果是否有引擎失败导致的缺口
+	Partial bool `json:"partial"`
+	// Families 本次探测确认可用的 IP 协议族（如 "IPv6"），未知时为空
+	Families string `json:"families,omitempty"`
 }
 
 // searchOptions 解析检索请求的参数，返回流水线参数与分页信息。
@@ -485,25 +569,33 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	key := searchCacheKey(opts)
-	out, cached := s.cache.get(key)
-	if !cached {
+	var out *app.Outcome
+	fromCache := false
+	// refresh=1 显式要求绕过缓存重搜：网络抖动留下的残缺结果不必等缓存过期
+	if !refreshRequested(r) {
+		if stored, _, ok := s.cache.get(key); ok {
+			out, fromCache = stored, true
+		}
+	}
+	if out == nil {
 		result, searchErr := app.Search(ctx, opts)
 		if searchErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": searchErr.Error()})
 			return
 		}
 		out = result
+		s.rememberFamilies(result.Families)
 		// 客户端中途断开时检索结果可能不完整，不能写进缓存
 		if r.Context().Err() == nil {
 			s.cache.put(key, out)
 		}
 	}
 
-	writeJSON(w, http.StatusOK, buildSearchResponse(out, perPage, page, time.Now()))
+	writeJSON(w, http.StatusOK, buildSearchResponse(out, perPage, page, time.Now(), fromCache))
 
 	// 只有真正跑了检索才记录，翻页命中缓存不重复计入检索日志；
 	// 但第一页重复搜索时应刷新搜索历史，让它回到最近使用的位置。
-	if !cached {
+	if !fromCache {
 		s.logSearch(r, opts, len(out.Results), out.Elapsed)
 	} else if page == 1 {
 		s.recordHistory(r, opts.Query)
@@ -511,7 +603,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 // buildSearchResponse 把完整的排序结果切成一页并组装成接口响应。
-func buildSearchResponse(out *app.Outcome, perPage, page int, now time.Time) searchResponse {
+func buildSearchResponse(out *app.Outcome, perPage, page int, now time.Time, fromCache bool) searchResponse {
 	total := len(out.Results)
 	start, end, page, totalPages := paginate(total, perPage, page)
 	pageItems := out.Results[start:end]
@@ -530,6 +622,11 @@ func buildSearchResponse(out *app.Outcome, perPage, page int, now time.Time) sea
 		PerPage:        perPage,
 		TotalPages:     totalPages,
 		PoolSize:       resultPoolSize,
+		Cached:         fromCache,
+		Partial:        len(out.Failures) > 0,
+	}
+	if out.Families.IPv4 || out.Families.IPv6 {
+		resp.Families = out.Families.String()
 	}
 	for _, f := range out.Failures {
 		resp.Failures = append(resp.Failures, map[string]string{"engine": f.Engine, "error": f.Err.Error()})

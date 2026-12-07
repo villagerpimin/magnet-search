@@ -32,6 +32,8 @@ serve 的全部配置（监听地址、代理、数据库、账号、检索默�
   --cluster-key mode   聚类粒度：resolution|full|none
   --no-probe           只用引擎元数据，不做 tracker/DHT 探测
   --no-split           只按完整查询检索，不拆成独立关键词
+  --ip-family mode     探测协议族：auto|ipv4|ipv6（默认 auto，IPv4 被拦截时用 ipv6）
+  --dht-node addr      DHT 引导节点，可重复，支持域名与 [IPv6]:端口
 
 网络选项:
   --proxy url[,url]    全局代理，可多个，按顺序回退
