@@ -70,7 +70,7 @@ msearch serve                        # 读 ./config.yaml，按里面的 addr 监
 数据不全时用下面两种方式立刻丢弃缓存重来：
 
 - 搜索框右侧的「刷新」按钮（`?refresh=1`）：忽略缓存重跑这一次检索；
-- 筛选栏的「清空缓存」按钮（`POST /api/cache/clear`）：清空检索结果、文件列表与失败记录。
+- 筛选栏的「清空缓存」按钮（`POST /api/cache/clear`）：清空检索结果、文件列表、预览信息与预览图，以及各类失败记录。
 
 命中缓存时状态栏会显示「来自缓存」或「缓存结果不完整」，点「刷新」即可补全。
 
@@ -141,6 +141,18 @@ msearch serve                        # 读 ./config.yaml，按里面的 addr 监
 每个文件行前带类型标签。两条通路都失败时记 10 分钟负缓存并显示「重试」按钮，用户也可以点
 「清空缓存」立刻重试；成功结果缓存 30 分钟。
 
+**磁力预览图**：详情抽屉的文件列表上方展示预览图，数据来自 [whatslink.info](https://whatslink.info/) 的链接信息接口——
+按 info hash 拼成完整磁力链接查询，接口返回的截图地址（`whatslink.link/image/<id>`）由服务端代理转发：
+
+- 浏览器只向本地 `/api/preview/image` 取图，出网走界面里配置的代理，也不把用户 IP 暴露给图片主机；
+- 只接受 whatslink 自家主机的 https 截图地址与十六进制图片 ID，服务端不会被当成任意 URL 的代理；
+- 预览信息缓存 30 分钟，未知资源或查询失败记 10 分钟负缓存并显示「重试」按钮；预览图缓存总内存上限 48 MB；
+- 两次对 whatslink.info 的查询至少间隔 1 秒，避免连续打开详情时撞上匿名配额；
+- 缩略图点击打开大图灯箱，截图带视频时间位置时在右下角显示时间。
+
+接口返回字段：`type`（`FILE` / `FOLDER`）、`file_type`、`name`、`size`、`count`、`source`（固定 `whatslink`）、
+`screenshots`（`[{time, url}]`，`url` 已改写为 `/api/preview/image?id=...`）。
+
 接口（供二次开发）：
 
 | 接口 | 说明 |
@@ -166,7 +178,9 @@ msearch serve                        # 读 ./config.yaml，按里面的 addr 监
 | `PUT /api/favorites/{id}` | 修改收藏标题与备注，body 为 `{"title":"…","note":"…"}` |
 | `DELETE /api/favorites/{id}` | 按 ID 删除收藏 |
 | `GET /api/files?hash=...` | 读取磁力内容：种子名称、总大小、文件列表与按类型汇总（`groups`），`source` 标明来自 `cache` / `mirror` / `dht`；加 `refresh=1` 绕过缓存。两条通路都拿不到时返回 404 |
-| `POST /api/cache/clear` | 清空服务端缓存，body 为 `{"scope":"all"}`（可选 `search` / `files`），返回各缓存被清掉的条数 |
+| `GET /api/preview?hash=...` | 读取 whatslink.info 的预览信息与截图列表（`screenshots[].url` 已改写为本地代理路径 `/api/preview/image?id=...`）；未知资源返回 404；加 `refresh=1` 绕过缓存 |
+| `GET /api/preview/image?id=...` | 代理转发一张预览图：按图片 ID 从 whatslink 拉取并缓存在服务端，返回 `image/*` |
+| `POST /api/cache/clear` | 清空服务端缓存，body 为 `{"scope":"all"}`（可选 `search` / `files` / `preview`），返回各缓存被清掉的条数 |
 
 搜索接口另外支持 `per_page`（每页条数，默认 20）与 `page`（页码，从 1 开始），
 返回体含 `total`、`page`、`per_page`、`total_pages`、`pool_size`。
@@ -314,9 +328,15 @@ account:
 | `mikan` | domestic | RSS + `.torrent` | 蜜柑计划，RSS 给种子下载地址，服务解析 info hash |
 | `acgrip` | domestic | RSS + `.torrent` | ACG.RIP，下载种子解析 info hash，中文动漫资源 |
 | `torrentscsv` | any | JSON API | torrents-csv.com，带做种/下载数与创建时间 |
+| `filemood` | overseas | HTML | FileMood.com，结果页直带 info hash 与做种/下载数，支持偏移翻页 |
+| `cilisousuo` | overseas | HTML | cilisousuo.co 中文磁力站，详情页给磁力；`.net` / `.cc` 备用域名 |
 
 `mikan` 与 `acgrip` 的 RSS 只给 `.torrent` 地址、不给 info hash，服务会并发下载种子文件并解析；
 为控制请求量，单次检索最多处理 24 条，解析失败的条目会被跳过。
+
+`cilisousuo` 的搜索列表只有标题、大小与 `/magnet/<短 ID>` 链接，磁力在详情页里，服务会并发抓取前几条详情页
+（最多 30 条）取 info hash；拆词变体不查，避免一次检索打出几十个请求。`filemood` 的做种/下载数取自结果行的
+`做种/下载` 列，遇到风控拦截页（"One moment..."）会等 1.5 秒重试一次。
 
 多数引擎带**镜像兜底**：主域名不可达时自动按顺序换下一个镜像。例如
 `bt4g` → bt4gprx.com / bt4g.org，`yts` → yts.rs / yts.gg / yts.am，
@@ -359,6 +379,10 @@ account:
    DOMAIN-SUFFIX,anidex.moe,PROXY
    DOMAIN-SUFFIX,rutracker.org,PROXY
    DOMAIN-SUFFIX,thepiratebay.org,PROXY
+   DOMAIN-SUFFIX,filemood.com,PROXY
+   DOMAIN-SUFFIX,cilisousuo.co,PROXY
+   DOMAIN-SUFFIX,cilisousuo.net,PROXY
+   DOMAIN-SUFFIX,cilisousuo.cc,PROXY
    ```
 
 2. **显式指定代理**：`./msearch --proxy http://127.0.0.1:7890 "search term"`。

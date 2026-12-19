@@ -397,6 +397,43 @@ main { flex: 1; padding: 4px 20px calc(28px + var(--nav-h) + var(--nav-offset) +
   border: 1px solid var(--border); border-radius: 4px; font-size: 10.5px; color: var(--muted); text-align: center;
 }
 .files .retry { margin-left: 8px; }
+
+/* 磁力预览图（whatslink.info） */
+.preview { margin-top: 18px; }
+.preview h4 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.preview .ftotal { color: var(--muted); font-size: 12px; font-weight: 400; }
+.preview .pshots {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; margin-top: 8px;
+}
+.preview .pshot {
+  position: relative; display: block; padding: 0; aspect-ratio: 16 / 9; overflow: hidden;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); cursor: zoom-in;
+}
+.preview .pshot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.preview .pshot:hover, .preview .pshot:focus-visible { border-color: var(--accent); }
+.preview .pshot .ptime {
+  position: absolute; right: 5px; bottom: 5px; padding: 0 5px; border-radius: 4px;
+  background: rgba(0,0,0,.72); color: #fff; font-size: 10.5px; line-height: 16px;
+  font-family: var(--mono); pointer-events: none;
+}
+.preview .pcredit { margin-top: 7px; color: var(--muted); font-size: 11.5px; }
+.preview .pcredit a { color: var(--muted); text-decoration: underline dotted; }
+.preview .pcredit a:hover { color: var(--accent); }
+.preview .retry { margin-left: 8px; }
+
+/* 预览大图灯箱 */
+.lightbox {
+  position: fixed; inset: 0; z-index: 90; display: none; align-items: center; justify-content: center;
+  padding: 20px; background: rgba(4, 6, 10, .88);
+}
+.lightbox.open { display: flex; }
+.lightbox img { max-width: 94vw; max-height: 88vh; border-radius: 8px; box-shadow: 0 12px 48px rgba(0,0,0,.6); }
+.lightbox-close {
+  position: absolute; top: 14px; right: 16px; width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center; font-size: 17px; line-height: 1; color: #fff;
+  background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.25);
+}
+.lightbox-close:hover { background: rgba(255,255,255,.26); }
 .searchbar .ghost {
   background: transparent; color: var(--muted); border: 1px solid var(--border);
   font-weight: 500; padding: 0 14px;
@@ -440,6 +477,7 @@ main { flex: 1; padding: 4px 20px calc(28px + var(--nav-h) + var(--nav-offset) +
   .fav-row .fbtns .mini { padding: 6px 12px; font-size: 12.5px; }
   .files ul { max-height: 45vh; }
   .files li { font-size: 11.5px; }
+  .preview .pshots { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
 
   /* 结果卡片：状态与按钮折到下一行，标题占满宽度 */
   .card { grid-template-columns: 22px 1fr; gap: 6px 9px; padding: 11px 12px; }
@@ -614,6 +652,10 @@ main { flex: 1; padding: 4px 20px calc(28px + var(--nav-h) + var(--nav-offset) +
 </button>
 
 <div class="mask" id="mask"></div>
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <img id="lightboxImg" alt="预览图">
+  <button class="lightbox-close" id="lightboxClose" type="button" aria-label="关闭预览图">✕</button>
+</div>
 <aside class="drawer" id="drawer">
   <div class="drawer-head">
     <h3 id="dTitle">详情</h3>
@@ -626,6 +668,7 @@ main { flex: 1; padding: 4px 20px calc(28px + var(--nav-h) + var(--nav-offset) +
     <button class="mini star" id="dFav" type="button">☆ 收藏</button>
   </div>
   <div class="parts" id="dParts"></div>
+  <div class="preview" id="dPreview"></div>
   <div class="files" id="dFiles"></div>
   <dl class="kv" id="dKv"></dl>
   <div class="hint" id="dHint"></div>
@@ -732,6 +775,7 @@ let currentDetail = null;
 let editingFavId = 0;
 let bottomTab = "home";
 const fileCache = new Map();
+const previewCache = new Map();
 
 const VERDICT = {
   alive:   { cls: "alive",   text: "活跃" },
@@ -1129,6 +1173,96 @@ function renderFiles(hash, meta) {
   box.innerHTML = html;
 }
 
+/* ---------- 磁力预览图（whatslink.info） ---------- */
+async function loadPreview(hash, refresh = false) {
+  const box = $("dPreview");
+  if (!box) return;
+  if (!hash) { box.innerHTML = ""; return; }
+  if (!refresh && previewCache.has(hash)) {
+    renderPreview(hash, previewCache.get(hash));
+    return;
+  }
+  if (refresh) previewCache.delete(hash);
+  box.innerHTML = `<h4>预览图</h4><div class="ftotal"><span class="spinner"></span> 正在获取预览图…</div>`;
+  try {
+    let url = "/api/preview?hash=" + encodeURIComponent(hash);
+    if (refresh) url += "&refresh=1";
+    const resp = await fetch(url);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || "暂无预览图");
+    previewCache.set(hash, data);
+    renderPreview(hash, data);
+  } catch (e) {
+    if (currentDetail && currentDetail.info_hash === hash) {
+      box.innerHTML = `<h4>预览图</h4><div class="ftotal">暂无预览图（${escapeHtml(e.message || "whatslink.info 没有该资源的信息")}）
+        <button class="mini retry" type="button" data-retry="${hash}">重试</button></div>`;
+      const btn = box.querySelector("[data-retry]");
+      if (btn) btn.onclick = () => loadPreview(hash, true);
+    }
+  }
+}
+
+// fmtShotTime 把截图在视频里的时间位置（秒）格式化为 分:秒 或 时:分:秒；0 表示未知，返回空串。
+function fmtShotTime(sec) {
+  if (!sec || sec <= 0) return "";
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
+}
+
+function renderPreview(hash, info) {
+  const box = $("dPreview");
+  if (!box || !currentDetail || currentDetail.info_hash !== hash) return;
+  const shots = info.screenshots || [];
+  if (!shots.length) {
+    box.innerHTML = `<h4>预览图</h4><div class="ftotal">该资源没有可用的预览图</div>`;
+    return;
+  }
+  let html = `<h4>预览图 <span class="ftotal">共 ${shots.length} 张</span></h4><div class="pshots">`;
+  html += shots.map((s) => {
+    const t = fmtShotTime(s.time);
+    return `<button class="pshot" type="button" data-preview="${escapeHtml(s.url)}" title="点击查看大图${t ? " · " + t : ""}">
+      <img src="${escapeHtml(s.url)}" alt="预览图" loading="lazy" decoding="async">
+      ${t ? `<span class="ptime">${t}</span>` : ""}
+    </button>`;
+  }).join("");
+  html += `</div><div class="pcredit">预览图来自 <a href="https://whatslink.info/" target="_blank" rel="noopener noreferrer">whatslink.info</a></div>`;
+  box.innerHTML = html;
+  box.querySelectorAll(".pshot").forEach((el) => {
+    el.onclick = () => openLightbox(el.dataset.preview);
+  });
+  box.querySelectorAll(".pshot img").forEach((img) => {
+    img.addEventListener("error", () => {
+      const tile = img.closest(".pshot");
+      if (tile) tile.remove();
+      if (!box.querySelector(".pshot")) {
+        box.innerHTML = `<h4>预览图</h4><div class="ftotal">预览图加载失败
+          <button class="mini retry" type="button">重试</button></div>`;
+        const btn = box.querySelector(".retry");
+        if (btn) btn.onclick = () => loadPreview(hash, true);
+      }
+    }, { once: true });
+  });
+}
+
+function openLightbox(url) {
+  if (!url) return;
+  $("lightboxImg").src = url;
+  $("lightbox").classList.add("open");
+  $("lightbox").setAttribute("aria-hidden", "false");
+}
+
+function closeLightbox() {
+  const box = $("lightbox");
+  if (!box.classList.contains("open")) return;
+  box.classList.remove("open");
+  box.setAttribute("aria-hidden", "true");
+  $("lightboxImg").removeAttribute("src");
+}
+
 /* ---------- 偏好设置：每页条数记在浏览器本地 ---------- */
 function loadPrefs() {
   try {
@@ -1508,6 +1642,7 @@ function openDetail(r) {
   ];
   $("dKv").innerHTML = kv.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(String(v))}</dd>`).join("");
   $("dHint").textContent = r.detail_url ? `详情页：${r.detail_url}` : "";
+  loadPreview(r.info_hash);
   loadFiles(r.info_hash);
   $("drawer").classList.add("open");
   syncMask();
@@ -1760,11 +1895,14 @@ async function clearServerCache() {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || "清空失败");
     fileCache.clear();
+    previewCache.clear();
     const c = data.cleared || {};
     const parts = [];
     if (c.search != null) parts.push(`检索 ${c.search}`);
     if (c.files != null) parts.push(`文件 ${c.files}`);
     if (c.file_misses != null) parts.push(`失败记录 ${c.file_misses}`);
+    if (c.preview != null) parts.push(`预览 ${c.preview}`);
+    if (c.preview_images != null) parts.push(`预览图 ${c.preview_images}`);
     toast(parts.length ? `缓存已清空（${parts.join("，")}）` : "缓存已清空");
   } catch (e) {
     toast(e.message || "清空缓存失败");
@@ -2012,10 +2150,15 @@ $("perPage").onchange = () => {
 $("applyProxy").onclick = applySettings;
 $("healthBtn").onclick = checkHealth;
 $("mask").onclick = () => { closeDetail(); closeFavDrawer(); closeAccountDrawer(); };
+$("lightbox").onclick = closeLightbox;
+$("lightboxClose").onclick = closeLightbox;
 $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") search(1); });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { closeDetail(); closeFavDrawer(); closeAccountDrawer(); hideTip(); return; }
+  if (e.key === "Escape") {
+    if ($("lightbox").classList.contains("open")) { closeLightbox(); return; }
+    closeDetail(); closeFavDrawer(); closeAccountDrawer(); hideTip(); return;
+  }
   // 正在输入框里打字时不抢焦点，否则代理地址之类的没法直接敲
   const el = document.activeElement;
   const tag = el ? el.tagName : "";

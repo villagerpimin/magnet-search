@@ -19,6 +19,7 @@ import (
 	"github.com/pigzhu/magnet-search/internal/engine"
 	"github.com/pigzhu/magnet-search/internal/liveness"
 	"github.com/pigzhu/magnet-search/internal/store"
+	"github.com/pigzhu/magnet-search/internal/whatslink"
 )
 
 //go:embed web
@@ -44,6 +45,20 @@ type Server struct {
 	cache *searchCache
 	// torrents 缓存按 info hash 拉取到的文件列表
 	torrents *torrentCache
+	// previews 缓存 whatslink.info 的磁力预览信息与短期失败
+	previews *previewCache
+	// previewImages 缓存经服务端转发的预览图
+	previewImages *previewImageCache
+	// previewAPIBase 是 whatslink.info 查询接口地址，测试时可指到假上游
+	previewAPIBase string
+	// previewImageBase 是预览图地址前缀，测试时可指到假上游
+	previewImageBase string
+	// previewGap 两次 whatslink.info 查询的最小间隔
+	previewGap time.Duration
+	// previewGate 保护 previewNext
+	previewGate sync.Mutex
+	// previewNext 是下一次允许请求 whatslink.info 的时间
+	previewNext time.Time
 	// settings 界面上可调整的检索设置
 	settings Settings
 	// settingsMu 保护 settings
@@ -108,13 +123,18 @@ func New(defaults app.Options, st *store.Store, dbSettings store.AppSettings) *S
 		settings.AllowRegister = dbSettings.AllowRegister
 	}
 	return &Server{
-		defaults:    defaults,
-		engineSpecs: reg.Specs(),
-		cache:       newSearchCache(),
-		torrents:    newTorrentCache(),
-		settings:    settings,
-		store:       st,
-		authSecret:  newAuthSecret(),
+		defaults:         defaults,
+		engineSpecs:      reg.Specs(),
+		cache:            newSearchCache(),
+		torrents:         newTorrentCache(),
+		previews:         newPreviewCache(),
+		previewImages:    newPreviewImageCache(),
+		previewAPIBase:   whatslink.Endpoint,
+		previewImageBase: whatslink.ImageBase,
+		previewGap:       previewDefaultGap,
+		settings:         settings,
+		store:            st,
+		authSecret:       newAuthSecret(),
 	}
 }
 
@@ -168,6 +188,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/favorites", s.requireAuth(s.handleFavorites))
 	mux.HandleFunc("/api/favorites/", s.requireAuth(s.handleFavoriteItem))
 	mux.HandleFunc("/api/files", s.requireAuth(s.handleFiles))
+	mux.HandleFunc("/api/preview", s.requireAuth(s.handlePreview))
+	mux.HandleFunc("/api/preview/image", s.requireAuth(s.handlePreviewImage))
 	mux.HandleFunc("/api/cache/clear", s.requireAuth(s.handleCacheClear))
 
 	return mux
@@ -267,7 +289,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 // cacheClearRequest 是清空缓存的请求体。
-// scope 支持 search（检索结果）、files（磁力文件列表）与 all（默认）。
+// scope 支持 search（检索结果）、files（磁力文件列表）、preview（预览信息与预览图）与 all（默认）。
 type cacheClearRequest struct {
 	Scope string `json:"scope"`
 }
@@ -296,12 +318,15 @@ func (s *Server) handleCacheClear(w http.ResponseWriter, r *http.Request) {
 	case "files":
 		files, misses := s.torrents.clear()
 		cleared["files"], cleared["file_misses"] = files, misses
+	case "preview":
+		s.clearPreviewInto(cleared)
 	case "all", "":
 		cleared["search"] = s.cache.clear()
 		files, misses := s.torrents.clear()
 		cleared["files"], cleared["file_misses"] = files, misses
+		s.clearPreviewInto(cleared)
 	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scope 只支持 search / files / all"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scope 只支持 search / files / preview / all"})
 		return
 	}
 	searchTotal, searchPartial := s.cache.size()

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pigzhu/magnet-search/internal/httpx"
 	"github.com/pigzhu/magnet-search/internal/magnet"
 	"github.com/pigzhu/magnet-search/internal/metadata"
 	"github.com/pigzhu/magnet-search/internal/torrent"
@@ -287,19 +286,7 @@ func (s *Server) loadFromPeers(ctx context.Context, hash string) (*torrent.Metai
 // fetchTorrent 从公共种子缓存拉取 .torrent 文件。
 // 代理按界面里的设置优先生效，失败后回退直连。
 func (s *Server) fetchTorrent(ctx context.Context, hash string) ([]byte, error) {
-	s.settingsMu.RLock()
-	saved := s.settings
-	s.settingsMu.RUnlock()
-
-	chain := splitList(saved.Proxy)
-	chain = append(chain, "")
-	client, err := httpx.New(httpx.Options{
-		Proxies:       chain,
-		ProxyUsername: saved.ProxyUsername,
-		ProxyPassword: saved.ProxyPassword,
-		Timeout:       10 * time.Second,
-		Retries:       0,
-	})
+	client, err := s.upstreamClient(10*time.Second, 0)
 	if err != nil {
 		return nil, err
 	}

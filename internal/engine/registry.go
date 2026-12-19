@@ -20,4 +20,6 @@ func RegisterAll(reg *Registry) {
 	RegisterTorrentsCsv(reg)
 	RegisterSukebei(reg)
 	RegisterJavDB(reg)
+	RegisterFilemood(reg)
+	RegisterCiliSousuo(reg)
 }

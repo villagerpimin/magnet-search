@@ -237,7 +237,7 @@ func TestNewEnginesRegistered(t *testing.T) {
 	for _, spec := range reg.Specs() {
 		names[spec.Name] = true
 	}
-	for _, want := range []string{"dmhy", "mikan", "acgrip", "torrentscsv"} {
+	for _, want := range []string{"dmhy", "mikan", "acgrip", "torrentscsv", "filemood", "cilisousuo"} {
 		if !names[want] {
 			t.Errorf("注册表缺少引擎 %s", want)
 		}

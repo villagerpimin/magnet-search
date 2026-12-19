@@ -11,8 +11,26 @@ import (
 
 	"github.com/pigzhu/magnet-search/internal/app"
 	"github.com/pigzhu/magnet-search/internal/engine"
+	"github.com/pigzhu/magnet-search/internal/httpx"
 	"github.com/pigzhu/magnet-search/internal/magnet"
 )
+
+// upstreamClient 构造对外请求用的 HTTP 客户端：先走界面里配置的代理，失败再回退直连。
+func (s *Server) upstreamClient(timeout time.Duration, retries int) (*httpx.Client, error) {
+	s.settingsMu.RLock()
+	saved := s.settings
+	s.settingsMu.RUnlock()
+
+	chain := splitList(saved.Proxy)
+	chain = append(chain, "")
+	return httpx.New(httpx.Options{
+		Proxies:       chain,
+		ProxyUsername: saved.ProxyUsername,
+		ProxyPassword: saved.ProxyPassword,
+		Timeout:       timeout,
+		Retries:       retries,
+	})
+}
 
 // buildProbeEngine 为自检构造一个引擎实例。
 func buildProbeEngine(spec engine.Spec, opts app.Options) (engine.Engine, error) {
